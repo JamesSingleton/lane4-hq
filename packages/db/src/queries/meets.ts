@@ -478,6 +478,39 @@ export async function addMeetEntry(
   return id;
 }
 
+/** Import path: every entry from a file in one insert. */
+export async function addMeetEntries(
+  meetId: string,
+  entries: readonly {
+    meetEventId: string;
+    membershipId: string;
+    seedTimeMs?: number | null;
+    status: "draft" | "approved" | "scratched";
+    seedTimeSource?: SeedTimeSource;
+    exhibition?: boolean;
+  }[],
+) {
+  for (let i = 0; i < entries.length; i += IMPORT_INSERT_CHUNK) {
+    await db.insert(meetEntries).values(
+      entries.slice(i, i + IMPORT_INSERT_CHUNK).map((entry) => ({
+        id: generateId(),
+        meetId,
+        meetEventId: entry.meetEventId,
+        membershipId: entry.membershipId,
+        seedTimeMs: entry.seedTimeMs ?? null,
+        seedTimeSource:
+          entry.seedTimeSource ??
+          (entry.seedTimeMs != null && entry.seedTimeMs > 0
+            ? ("personal_best" as const)
+            : ("no_time" as const)),
+        entryNotes: null,
+        status: entry.status,
+        exhibition: entry.exhibition ?? false,
+      })),
+    );
+  }
+}
+
 export async function upsertMeetCommitment(
   meetId: string,
   membershipId: string,
@@ -832,86 +865,166 @@ export async function addMeetResult(
   return id;
 }
 
-/** Import path: one row per swimmer, event, and round. A second upload updates it. */
-export async function upsertImportedMeetResult(
+export type ImportedMeetResultInput = {
+  meetEventId: string;
+  swimmerId: string;
+  timeMs: number;
+  place?: number;
+  isDq?: boolean;
+  splitTimes?: number[] | null;
+  round?: MeetResultRound | null;
+  heat?: number | null;
+  lane?: number | null;
+  exhibition?: boolean;
+  dqCode?: string | null;
+};
+
+/** Rows per insert statement on the file import path. */
+const IMPORT_INSERT_CHUNK = 500;
+
+/**
+ * Import path for a whole file: one row per swimmer, event, and round, and a
+ * second upload updates it. Reads the meet once and inserts in bulk, because a
+ * dozen round trips per row outlasts the request on a full team's results.
+ *
+ * Does not write best times. Recompute them for the swimmers afterwards.
+ */
+export async function upsertImportedMeetResults(
   meetId: string,
-  meetEventId: string,
-  swimmerId: string,
-  timeMs: number,
-  options?: {
-    place?: number;
-    isDq?: boolean;
-    previousBestTimeMs?: number | null;
-    splitTimes?: number[] | null;
-    round?: MeetResultRound | null;
-    heat?: number | null;
-    lane?: number | null;
-    exhibition?: boolean;
-    dqCode?: string | null;
-  },
+  rows: readonly ImportedMeetResultInput[],
 ) {
-  const round = options?.round ?? null;
-  const [existing] = await db
-    .select({ id: meetResults.id })
-    .from(meetResults)
-    .where(
-      and(
-        eq(meetResults.meetId, meetId),
-        eq(meetResults.meetEventId, meetEventId),
-        eq(meetResults.swimmerId, swimmerId),
-        round == null
-          ? isNull(meetResults.round)
-          : eq(meetResults.round, round),
-      ),
-    )
-    .limit(1);
+  if (rows.length === 0) return;
 
-  if (!existing) {
-    return addMeetResult(meetId, meetEventId, swimmerId, timeMs, options);
-  }
-
-  const [meet] = await db
-    .select({ startDate: meets.startDate, course: meets.course })
-    .from(meets)
-    .where(eq(meets.id, meetId))
-    .limit(1);
-  const [event] = await db
+  const swimmerIds = [...new Set(rows.map((row) => row.swimmerId))];
+  const events = await db
     .select({
+      id: meetEvents.id,
       eventKey: meetEvents.eventKey,
       stroke: meetEvents.stroke,
-      course: swimEvents.course,
     })
     .from(meetEvents)
-    .leftJoin(swimEvents, eq(swimEvents.eventKey, meetEvents.eventKey))
-    .where(eq(meetEvents.id, meetEventId))
-    .limit(1);
-
-  await db
-    .update(meetResults)
-    .set({
-      timeMs,
-      place: options?.place ?? null,
-      isDq: options?.isDq ?? false,
-      splitTimes: options?.splitTimes ?? null,
-      heat: options?.heat ?? null,
-      lane: options?.lane ?? null,
-      exhibition: options?.exhibition ?? false,
-      dqCode: options?.dqCode ?? null,
+    .where(eq(meetEvents.meetId, meetId));
+  const existing = await db
+    .select({
+      id: meetResults.id,
+      meetEventId: meetResults.meetEventId,
+      swimmerId: meetResults.swimmerId,
+      round: meetResults.round,
     })
-    .where(eq(meetResults.id, existing.id));
+    .from(meetResults)
+    .where(eq(meetResults.meetId, meetId));
+  const bests = await db
+    .select({
+      swimmerId: swimmerBestTimes.swimmerId,
+      eventKey: swimmerBestTimes.eventKey,
+      timeMs: swimmerBestTimes.timeMs,
+    })
+    .from(swimmerBestTimes)
+    .where(inArray(swimmerBestTimes.swimmerId, swimmerIds));
 
-  if (event && !options?.isDq && !isRelayStroke(event.stroke, event.eventKey)) {
-    await upsertBestTime({
-      swimmerId,
-      eventKey: event.eventKey,
-      course: event.course ?? meet?.course ?? "SCY",
-      timeMs,
-      achievedAt: meet?.startDate ?? new Date(),
-      meetId,
-    });
+  const eventById = new Map(events.map((event) => [event.id, event]));
+  const resultKey = (row: {
+    meetEventId: string;
+    swimmerId: string;
+    round?: MeetResultRound | null;
+  }) => `${row.meetEventId}|${row.swimmerId}|${row.round ?? ""}`;
+  const existingIdByKey = new Map(
+    existing.map((row) => [resultKey(row), row.id]),
+  );
+
+  // Fastest known time per swimmer and event, kept current as the file's own
+  // rows go by so a final sees the prelim swum before it.
+  const bestByKey = new Map<string, number | null>();
+  const swimmersWithBests = new Set<string>();
+  for (const best of bests) {
+    swimmersWithBests.add(best.swimmerId);
+    const key = `${best.swimmerId}|${best.eventKey}`;
+    const known = bestByKey.get(key);
+    if (known == null || best.timeMs < known) bestByKey.set(key, best.timeMs);
+  }
+  async function bestTimeBefore(swimmerId: string, eventKey: string) {
+    const key = `${swimmerId}|${eventKey}`;
+    if (bestByKey.has(key)) return bestByKey.get(key) ?? null;
+    // A best under another key for the same swim needs the full lookup. A
+    // swimmer with no best times at all cannot have one.
+    const found = swimmersWithBests.has(swimmerId)
+      ? ((await findSwimmerBestTime(swimmerId, eventKey))?.timeMs ?? null)
+      : null;
+    bestByKey.set(key, found);
+    return found;
   }
 
-  return existing.id;
+  type ResultValues = {
+    timeMs: number;
+    place: number | null;
+    isDq: boolean;
+    splitTimes: number[] | null;
+    heat: number | null;
+    lane: number | null;
+    exhibition: boolean;
+    dqCode: string | null;
+  };
+  const inserts = new Map<string, typeof meetResults.$inferInsert>();
+  const updates = new Map<string, ResultValues>();
+
+  for (const row of rows) {
+    const event = eventById.get(row.meetEventId);
+    if (event && isRelayStroke(event.stroke, event.eventKey)) {
+      throw new Error(
+        "Relay times are recorded as team results, not individual swims.",
+      );
+    }
+
+    const values: ResultValues = {
+      timeMs: row.timeMs,
+      place: row.place ?? null,
+      isDq: row.isDq ?? false,
+      splitTimes: row.splitTimes ?? null,
+      heat: row.heat ?? null,
+      lane: row.lane ?? null,
+      exhibition: row.exhibition ?? false,
+      dqCode: row.dqCode ?? null,
+    };
+    const key = resultKey(row);
+    const existingId = existingIdByKey.get(key);
+    const queued = inserts.get(key);
+    if (existingId) {
+      updates.set(existingId, values);
+    } else if (queued) {
+      // The file repeats this swim: the later row wins, as on a second upload.
+      Object.assign(queued, values);
+    } else {
+      inserts.set(key, {
+        id: generateId(),
+        meetId,
+        meetEventId: row.meetEventId,
+        swimmerId: row.swimmerId,
+        round: row.round ?? null,
+        previousBestTimeMs: event
+          ? await bestTimeBefore(row.swimmerId, event.eventKey)
+          : null,
+        ...values,
+      });
+    }
+
+    if (event && !values.isDq && row.timeMs > 0) {
+      const bestKey = `${row.swimmerId}|${event.eventKey}`;
+      const known = bestByKey.get(bestKey);
+      if (known == null || row.timeMs < known) {
+        bestByKey.set(bestKey, row.timeMs);
+      }
+    }
+  }
+
+  const newRows = [...inserts.values()];
+  for (let i = 0; i < newRows.length; i += IMPORT_INSERT_CHUNK) {
+    await db
+      .insert(meetResults)
+      .values(newRows.slice(i, i + IMPORT_INSERT_CHUNK));
+  }
+  for (const [id, values] of updates) {
+    await db.update(meetResults).set(values).where(eq(meetResults.id, id));
+  }
 }
 
 export type ResolvedMeetResultInput = {

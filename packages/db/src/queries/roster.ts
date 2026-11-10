@@ -1087,20 +1087,37 @@ export type ArchivedTeamSwimmer = {
   leftAt: Date | null;
 };
 
+type TeamSwimmerIdentity = {
+  governingBodyId?: string | null;
+  firstName?: string;
+  lastName?: string;
+  preferredName?: string | null;
+  dateOfBirth?: string | null;
+};
+
 /**
  * Archived (inactive) swimmers on this team who match a USA Swimming ID or
  * name + date of birth. Used so create/import reactivate instead of duplicating.
  */
 export async function findArchivedTeamSwimmers(
   organizationId: string,
-  identity: {
-    governingBodyId?: string | null;
-    firstName?: string;
-    lastName?: string;
-    preferredName?: string | null;
-    dateOfBirth?: string | null;
-  },
+  identity: TeamSwimmerIdentity,
 ): Promise<ArchivedTeamSwimmer[]> {
+  const matches = await findTeamSwimmersByIdentity(organizationId, identity, [
+    "inactive",
+  ]);
+  return matches.map(({ status: _status, ...swimmer }) => swimmer);
+}
+
+/**
+ * Swimmers on this team, in any of `statuses`, who match a USA Swimming ID or
+ * name + date of birth.
+ */
+async function findTeamSwimmersByIdentity(
+  organizationId: string,
+  identity: TeamSwimmerIdentity,
+  statuses: ("active" | "inactive")[],
+): Promise<(ArchivedTeamSwimmer & { status: "active" | "inactive" })[]> {
   const governingBodyId = identity.governingBodyId?.trim() || null;
   const dateOfBirth = identity.dateOfBirth?.trim()
     ? normalizeDateOfBirth(identity.dateOfBirth)
@@ -1129,17 +1146,18 @@ export async function findArchivedTeamSwimmers(
       dateOfBirth: swimmers.dateOfBirth,
       governingBodyId: swimmers.governingBodyId,
       leftAt: teamSwimmerMemberships.leftAt,
+      status: teamSwimmerMemberships.status,
     })
     .from(teamSwimmerMemberships)
     .innerJoin(swimmers, eq(teamSwimmerMemberships.swimmerId, swimmers.id))
     .where(
       and(
         eq(teamSwimmerMemberships.organizationId, organizationId),
-        eq(teamSwimmerMemberships.status, "inactive"),
+        inArray(teamSwimmerMemberships.status, statuses),
         or(...narrowing),
       ),
     )
-    .limit(20);
+    .limit(40);
 
   return rows.filter((row) => {
     if (governingBodyId && row.governingBodyId === governingBodyId) {
@@ -1308,12 +1326,27 @@ export async function addSwimmer(
   }
 
   if (!data.forceNewPerson) {
-    const archived = await findArchivedTeamSwimmers(organizationId, {
-      firstName: data.firstName,
-      lastName: data.lastName,
-      preferredName: data.preferredName,
-      dateOfBirth: data.dateOfBirth,
-    });
+    const onTeam = await findTeamSwimmersByIdentity(
+      organizationId,
+      {
+        firstName: data.firstName,
+        lastName: data.lastName,
+        preferredName: data.preferredName,
+        dateOfBirth: data.dateOfBirth,
+      },
+      ["active", "inactive"],
+    );
+    // Same name and birth date as an active teammate: importing a file twice
+    // must not add everyone again.
+    const active = onTeam.find((s) => s.status === "active");
+    if (active) {
+      return {
+        swimmerId: active.swimmerId,
+        membershipId: active.membershipId,
+        alreadyOnTeam: true as const,
+      };
+    }
+    const archived = onTeam.filter((s) => s.status === "inactive");
     if (archived.length === 1) {
       return reactivateMembershipFromRow(
         organizationId,

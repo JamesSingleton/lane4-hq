@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   collectRosterImportRowErrors,
+  dedupeRosterImportRows,
   formatRosterImportField,
   serializeRosterImportErrorsCsv,
   validateRosterImportRows,
@@ -106,5 +107,31 @@ describe("validateRosterImportRows", () => {
     expect(csv).toContain("row,name,field,message");
     expect(csv).toContain("Ada Lovelace");
     expect(csv).toContain('"O\'Brien, Pat"');
+  });
+});
+
+describe("dedupeRosterImportRows", () => {
+  const sam = {
+    firstName: "Sam",
+    lastName: "Swimmer",
+    dateOfBirth: "2010-01-01",
+    gender: "male" as const,
+  };
+
+  it("keeps the first row for a repeated name and birth date", () => {
+    const rows = dedupeRosterImportRows([
+      { row: 2, data: sam },
+      { row: 3, data: { ...sam, firstName: " SAM ", lastName: "swimmer" } },
+      { row: 4, data: { ...sam, dateOfBirth: "2011-01-01" } },
+    ]);
+    expect(rows.map((r) => r.row)).toEqual([2, 4]);
+  });
+
+  it("treats a repeated USA Swimming ID as the same swimmer", () => {
+    const rows = dedupeRosterImportRows([
+      { row: 2, data: { ...sam, usaMemberId: "ABC123" } },
+      { row: 3, data: { ...sam, firstName: "Samuel", usaMemberId: "ABC123" } },
+    ]);
+    expect(rows.map((r) => r.row)).toEqual([2]);
   });
 });

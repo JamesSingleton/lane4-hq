@@ -41,6 +41,7 @@ import {
 } from "@lane4hq/emails";
 import { isMinorSwimmer } from "@lane4hq/swim-core/age";
 import {
+  dedupeRosterImportRows,
   type RosterImportRowError,
   type RosterImportValidatedRow,
   validateRosterImportRows,
@@ -797,6 +798,9 @@ export async function previewRosterFileImportAction(
   };
 }
 
+/** Rows written at once; well under the database pool's 25 connections. */
+const ROSTER_IMPORT_CONCURRENCY = 8;
+
 export type RosterFileImportResult = {
   imported: number;
   reactivated: number;
@@ -828,12 +832,19 @@ async function importValidatedRosterRows(
     let linkedExisting = 0;
     let skipped = summary.invalidRowCount;
 
-    for (const { data: row } of rows) {
+    // A file can list one swimmer twice. Keep the first so two rows never
+    // race to create the same person.
+    const unique = dedupeRosterImportRows(rows);
+    skipped += rows.length - unique.length;
+
+    const importRow = async ({ data: row }: RosterImportValidatedRow) => {
       try {
         const result = await addSwimmer(teamId, row, {
           viewerUserId: session?.user?.id,
         });
-        if ("reactivated" in result && result.reactivated) {
+        if ("alreadyOnTeam" in result) {
+          skipped++;
+        } else if ("reactivated" in result && result.reactivated) {
           reactivated++;
         } else if ("linkedExisting" in result && result.linkedExisting) {
           linkedExisting++;
@@ -846,10 +857,18 @@ async function importValidatedRosterRows(
           error.message === "Swimmer is already on this team"
         ) {
           skipped++;
-          continue;
+          return;
         }
         throw error;
       }
+    };
+
+    // One swimmer takes about a dozen database round trips, so a team-sized
+    // file run one row at a time outlasts the request.
+    for (let i = 0; i < unique.length; i += ROSTER_IMPORT_CONCURRENCY) {
+      await Promise.all(
+        unique.slice(i, i + ROSTER_IMPORT_CONCURRENCY).map(importRow),
+      );
     }
 
     revalidatePath(`/team/${teamId}/roster`);

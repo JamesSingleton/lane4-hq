@@ -1,3 +1,4 @@
+import { normalizeDateOfBirth, normalizePersonName } from "./people";
 import { parseClassYear } from "./team-types";
 import {
   type RosterFileImportRow,
@@ -120,4 +121,28 @@ export function serializeRosterImportErrorsCsv(
       .join(","),
   );
   return [header, ...lines].join("\n");
+}
+
+/**
+ * Drops rows that repeat an earlier row's swimmer (same USA Swimming ID, or
+ * same name and birth date), keeping the first.
+ */
+export function dedupeRosterImportRows(
+  rows: RosterImportValidatedRow[],
+): RosterImportValidatedRow[] {
+  const seen = new Set<string>();
+  return rows.filter(({ data }) => {
+    const usaMemberId = data.usaMemberId?.trim();
+    const keys = [
+      [
+        normalizePersonName(data.firstName),
+        normalizePersonName(data.lastName),
+        normalizeDateOfBirth(data.dateOfBirth),
+      ].join("|"),
+    ];
+    if (usaMemberId) keys.push(`id|${usaMemberId}`);
+    if (keys.some((key) => seen.has(key))) return false;
+    for (const key of keys) seen.add(key);
+    return true;
+  });
 }

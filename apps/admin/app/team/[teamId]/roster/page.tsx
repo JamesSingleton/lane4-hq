@@ -246,6 +246,10 @@ async function RosterSwimmersTable({
   );
 }
 
+// Roster import runs as a Server Action from this page. The project default
+// (15 seconds) cut a 91-swimmer import off partway.
+export const maxDuration = 60;
+
 export default async function RosterPage({
   params,
   searchParams,

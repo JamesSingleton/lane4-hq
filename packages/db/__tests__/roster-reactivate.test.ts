@@ -84,6 +84,7 @@ const archivedRow = {
   dateOfBirth: "2011-04-17",
   governingBodyId: null,
   leftAt: new Date("2026-03-04T00:00:00.000Z"),
+  status: "inactive" as const,
 };
 
 const newSwimmerInput = {
@@ -240,6 +241,20 @@ describe("addSwimmer with an archived teammate", () => {
       reactivated: true,
     });
     expect(inserts.some((i) => i.table === teamSwimmerMemberships)).toBe(false);
+  });
+
+  it("returns the active teammate with the same name and birth date", async () => {
+    selectQueue.push([{ ...archivedRow, status: "active", leftAt: null }]);
+
+    const result = await addSwimmer(orgId, newSwimmerInput);
+
+    expect(result).toEqual({
+      swimmerId: "swimmer-1",
+      membershipId: "membership-1",
+      alreadyOnTeam: true,
+    });
+    expect(insert).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
   });
 
   it("still rejects swimmers who are already active on the team", async () => {

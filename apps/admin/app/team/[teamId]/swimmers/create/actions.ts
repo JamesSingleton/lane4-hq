@@ -49,6 +49,9 @@ export async function createSwimmerAction(
   const result = await addSwimmer(teamId, parsed, {
     viewerUserId: userId,
   });
+  if ("alreadyOnTeam" in result) {
+    throw new Error("Swimmer is already on this team");
+  }
 
   if (
     isMinorSwimmer(parsed.dateOfBirth) &&

@@ -18,6 +18,7 @@ import {
   updateImportJob,
 } from "@lane4hq/db/queries/imports";
 import {
+  addMeetEntries,
   addMeetEntry,
   addMeetEvent,
   addMeetResult,
@@ -35,6 +36,7 @@ import {
   getMeetRelayTeams,
   getMeets,
   getRosterBestTimesForEvents,
+  type ImportedMeetResultInput,
   replaceMeetRelayLegs,
   replaceMeetRelayTeams,
   setMeetCommitmentRelayOnly,
@@ -42,7 +44,7 @@ import {
   updateMeetEntry,
   updateMeetEntryStatus,
   updateMeetEvent,
-  upsertImportedMeetResult,
+  upsertImportedMeetResults,
   upsertMeetCommitment,
   upsertMeetRelayResult,
 } from "@lane4hq/db/queries/meets";
@@ -1066,6 +1068,9 @@ function relayLegNames(
     });
 }
 
+/** Swimmers recomputed at once; well under the database pool's 25 connections. */
+const BEST_TIME_CONCURRENCY = 8;
+
 export async function importMeetFileAction(
   teamId: string,
   files: MeetImportFilePayload[],
@@ -1510,17 +1515,19 @@ export async function importMeetFileAction(
       entriesSkipped += plannedEntries.entriesSkipped;
       unmatched += plannedEntries.unmatched;
       const entryWarnings = plannedEntries.warnings;
+      // Entries and results are written in bulk after the loops: one round
+      // trip per row outlasts the request on a full team's file.
+      const entriesToAdd: Parameters<typeof addMeetEntries>[1][number][] = [];
+      const resultsToSave: ImportedMeetResultInput[] = [];
       for (const accepted of plannedEntries.accepted) {
-        await addMeetEntry(
-          meetId,
-          accepted.meetEventId,
-          accepted.membershipId,
-          accepted.seedTimeMs,
-          undefined,
-          "draft",
-          accepted.seedTimeSource,
-          accepted.exhibition,
-        );
+        entriesToAdd.push({
+          meetEventId: accepted.meetEventId,
+          membershipId: accepted.membershipId,
+          seedTimeMs: accepted.seedTimeMs,
+          status: "draft",
+          seedTimeSource: accepted.seedTimeSource,
+          exhibition: accepted.exhibition,
+        });
         occupiedEntryKeys.add(
           `${accepted.membershipId}:${accepted.meetEventId}`,
         );
@@ -1577,22 +1584,19 @@ export async function importMeetFileAction(
         }
 
         const noSwim = isImportedNoSwim(result.time, result.noSwim);
-        await upsertImportedMeetResult(
-          meetId,
+        resultsToSave.push({
           meetEventId,
-          resolved.swimmerId,
-          plannedResult.timeMs,
-          {
-            place: result.place,
-            isDq: noSwim ? false : result.isDq,
-            splitTimes: result.splitsMs,
-            round: result.resultType,
-            heat: result.heat,
-            lane: result.lane,
-            exhibition: result.exhibition,
-            dqCode: noSwim ? "NS" : result.dqCode,
-          },
-        );
+          swimmerId: resolved.swimmerId,
+          timeMs: plannedResult.timeMs,
+          place: result.place,
+          isDq: noSwim ? false : result.isDq,
+          splitTimes: result.splitsMs,
+          round: result.resultType,
+          heat: result.heat,
+          lane: result.lane,
+          exhibition: result.exhibition,
+          dqCode: noSwim ? "NS" : result.dqCode,
+        });
         resultSwimmerIds.add(resolved.swimmerId);
         resultsAdded++;
 
@@ -1600,20 +1604,20 @@ export async function importMeetFileAction(
         if (looksLikeResults && !occupiedEntryKeys.has(entryKey)) {
           const seedTimeMs =
             plannedResult.timeMs > 0 ? plannedResult.timeMs : undefined;
-          await addMeetEntry(
-            meetId,
+          entriesToAdd.push({
             meetEventId,
-            resolved.membershipId,
+            membershipId: resolved.membershipId,
             seedTimeMs,
-            undefined,
-            "approved",
-            seedTimeMs != null ? "manual" : "no_time",
-            result.exhibition === true,
-          );
+            status: "approved",
+            seedTimeSource: seedTimeMs != null ? "manual" : "no_time",
+            exhibition: result.exhibition === true,
+          });
           occupiedEntryKeys.add(entryKey);
           entriesAdded++;
         }
       }
+      await upsertImportedMeetResults(meetId, resultsToSave);
+      await addMeetEntries(meetId, entriesToAdd);
 
       let relaysAdded = 0;
       const relayLegsByEvent = new Map<
@@ -1953,9 +1957,14 @@ export async function importMeetFileAction(
 
     const swimmerIds = [...resultSwimmerIds];
     if (swimmerIds.length > 0) {
+      // The import writes results only; this is what sets best times.
       after(async () => {
-        for (const swimmerId of swimmerIds) {
-          await recomputeBestTimesForSwimmer(swimmerId);
+        for (let i = 0; i < swimmerIds.length; i += BEST_TIME_CONCURRENCY) {
+          await Promise.all(
+            swimmerIds
+              .slice(i, i + BEST_TIME_CONCURRENCY)
+              .map((swimmerId) => recomputeBestTimesForSwimmer(swimmerId)),
+          );
         }
         revalidatePath(`/team/${teamId}/progression`);
       });
